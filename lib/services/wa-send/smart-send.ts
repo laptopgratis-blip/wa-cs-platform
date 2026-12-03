@@ -21,6 +21,7 @@ import {
 } from '@/lib/services/waba/send-template'
 import type { TemplateSendParams } from '@/lib/services/waba/template-payload'
 import { findApprovedTemplate } from '@/lib/services/waba/templates'
+import { decisiveFailure } from '@/lib/services/wa-send/failure-code'
 import {
   decideTemplateForCandidate,
   isPermanentCloudCode,
@@ -72,6 +73,12 @@ export interface SmartSendInput {
   source: string
   /** default true — Cloud dalam window kirim free-text (gratis) dulu. */
   allowFreeformInWindow?: boolean
+  /**
+   * Opt-in (follow-up): window 24 jam dihitung PER NOMOR pengirim seperti
+   * aturan Meta — chat customer ke nomor A tidak membuka window nomor B.
+   * Tanpa ini teks lewat B diterima lalu ditolak belakangan (131047).
+   */
+  windowPerSession?: boolean
   /** Kontak/penerima untuk jejak Message (opsional). */
   contactId?: string
   pushName?: string | null
@@ -124,23 +131,6 @@ function combineError(attempts: SmartSendAttempt[]): string {
     .join(' | ')
 }
 
-// Prioritas kode gabungan: yang paling "actionable" untuk user.
-const CODE_PRIORITY: SmartSendCode[] = [
-  'INSUFFICIENT_CREDIT',
-  'NO_TEMPLATE',
-  'MARKETING_OPT_OUT',
-  'BLACKLISTED',
-  'WINDOW_CLOSED',
-  'META_ERROR',
-  'BAILEYS_ERROR',
-  'NO_SESSION',
-]
-
-function pickCode(codes: (SmartSendCode | undefined)[]): SmartSendCode {
-  for (const c of CODE_PRIORITY) if (codes.includes(c)) return c
-  return 'NO_SESSION'
-}
-
 function mapCloudCode(code: string | undefined): SmartSendCode {
   switch (code) {
     case 'INSUFFICIENT_CREDIT':
@@ -169,6 +159,35 @@ async function cloudWindowOpen(userId: string, to: string): Promise<boolean> {
     orderBy: CONTACT_RECENCY_ORDER,
   })
   return isWindowOpen(c?.windowExpiresAt)
+}
+
+const WINDOW_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Customer menulis ke nomor INI dalam 24 jam terakhir. Dicocokkan lewat nomor,
+ * bukan id sesi: "Hapus & logout" lalu hubungkan ulang membuat baris sesi
+ * baru, sedangkan pesan lama tetap menunjuk baris lama.
+ */
+async function inboundOnSession(
+  cand: SenderCandidate,
+  to: string,
+): Promise<boolean> {
+  const inbound = await prisma.message.findFirst({
+    where: {
+      waSession: cand.phoneNumber
+        ? {
+            userId: cand.userId,
+            provider: 'CLOUD_API',
+            phoneNumber: cand.phoneNumber,
+          }
+        : { id: cand.sessionId },
+      role: 'USER',
+      createdAt: { gt: new Date(Date.now() - WINDOW_MS) },
+      contact: { userId: cand.userId, phoneNumber: to.replace(/\D/g, '') },
+    },
+    select: { id: true },
+  })
+  return inbound !== null
 }
 
 const RESOLVE_SELECT = {
@@ -292,15 +311,14 @@ async function resolveTemplate(
 
 function failureResult(
   attempts: SmartSendAttempt[],
-  codes: (SmartSendCode | undefined)[],
   permanents: boolean[],
 ): SmartSendResult {
-  const code = pickCode(codes)
+  const { code, detail } = decisiveFailure(attempts)
   return {
     success: false,
     code,
     error: combineError(attempts),
-    detail: attempts.find((a) => a.smartCode === code)?.error,
+    detail,
     permanent: permanents.length > 0 && permanents.every(Boolean),
     attempts,
   }
@@ -310,8 +328,7 @@ export async function smartSend(
   input: SmartSendInput,
 ): Promise<SmartSendResult> {
   const attempts: SmartSendAttempt[] = []
-  const codes: (SmartSendCode | undefined)[] = []
-  // Paralel dengan `codes`: apakah kegagalan final kandidat itu permanen.
+  // Apakah kegagalan final tiap kandidat permanen (satu nilai per kandidat).
   const permanents: boolean[] = []
   const getLinked = linkedLoader(input.template)
   const allowFreeform = input.allowFreeformInWindow ?? true
@@ -354,13 +371,19 @@ export async function smartSend(
           smartCode: 'BAILEYS_ERROR',
           permanent: false,
         })
-        codes.push('BAILEYS_ERROR')
         permanents.push(false)
         continue
       }
 
       // ── CLOUD_API ──
-      if (allowFreeform && (await cloudWindowOpen(cand.userId, input.to))) {
+      // Window terbuka tapi kirim teks gagal karena sebab lain (bukan window)
+      // = error kirim sungguhan: ikut menentukan alasan & tidak permanen.
+      let textSendFailed = false
+      if (
+        allowFreeform &&
+        (await cloudWindowOpen(cand.userId, input.to)) &&
+        (!input.windowPerSession || (await inboundOnSession(cand, input.to)))
+      ) {
         const r = await waService.sendMessage(
           cand.sessionId,
           input.to,
@@ -378,11 +401,16 @@ export async function smartSend(
             attempts,
           }
         }
+        const textCode = (r as { code?: string }).code
+        textSendFailed = textCode !== 'WINDOW_CLOSED'
         attempts.push({
           sessionId: cand.sessionId,
           via: 'CLOUD_TEXT',
           error: r.error ?? 'gagal',
-          code: (r as { code?: string }).code,
+          code: textCode,
+          ...(textSendFailed
+            ? { smartCode: 'META_ERROR' as const, permanent: false }
+            : {}),
         })
         // lanjut coba template di sesi yang sama
       }
@@ -400,7 +428,6 @@ export async function smartSend(
           smartCode: 'WINDOW_CLOSED',
           permanent: false,
         })
-        codes.push('WINDOW_CLOSED')
         permanents.push(false)
         continue
       }
@@ -418,8 +445,7 @@ export async function smartSend(
           smartCode,
           permanent: decision.permanent,
         })
-        codes.push(smartCode)
-        permanents.push(decision.permanent)
+        permanents.push(decision.permanent && !textSendFailed)
         continue
       }
       const templateId = decision.templateId
@@ -455,7 +481,6 @@ export async function smartSend(
         smartCode: code,
         permanent,
       })
-      codes.push(code)
       permanents.push(permanent)
     } catch (err) {
       const smartCode: SmartSendCode =
@@ -467,10 +492,9 @@ export async function smartSend(
         smartCode,
         permanent: false,
       })
-      codes.push(smartCode)
       permanents.push(false)
     }
   }
 
-  return failureResult(attempts, codes, permanents)
+  return failureResult(attempts, permanents)
 }

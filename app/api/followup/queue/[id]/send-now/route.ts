@@ -69,7 +69,9 @@ export async function POST(_req: Request, { params }: Params) {
           customerPhone: item.customerPhone,
           message: item.resolvedMessage,
           status: 'FAILED',
-          errorMessage: send.error ?? reason,
+          // Alasan ramah dulu, teks mentah per-sesi menyusul (format = cron).
+          errorMessage:
+            send.error && send.error !== reason ? `${reason}\n\n${send.error}` : reason,
           source: 'MANUAL',
         },
       })

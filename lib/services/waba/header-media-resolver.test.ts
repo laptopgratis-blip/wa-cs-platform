@@ -110,6 +110,34 @@ async function main(): Promise<void> {
     assert.equal(log.refreshes.length, 0)
   })
 
+  await check('upload ditolak → error mentah Meta diteruskan (pengirim menilai nomor putus)', async () => {
+    const error = { code: 190, message: 'token mati' }
+    const { deps } = fakeDeps({ upload: async () => ({ ok: false, error }) })
+    const r = await resolveTemplateHeaderMedia({ ...BASE, template: tpl(), deps })
+    assert.equal(r.ok, false)
+    assert.deepEqual(r.ok ? null : r.uploadError, error)
+  })
+
+  await check('refresh template ditolak karena token mati → error diteruskan; template hilang → tidak', async () => {
+    const run = async (metaError?: { code: number; message: string }) => {
+      clearHeaderMediaCache()
+      const { deps } = fakeDeps({
+        download: async () => ({ ok: false, status: 403, error: 'HTTP 403' }),
+        fetchTemplateHeaderUrl: async () => ({ ok: false, transient: false, error: 'x', metaError }),
+      })
+      const r = await resolveTemplateHeaderMedia({ ...BASE, template: tpl(), deps })
+      return r.ok ? null : r.uploadError
+    }
+    assert.equal((await run({ code: 190, message: 'token mati' }))?.code, 190)
+    assert.equal(await run(undefined), undefined)
+  })
+
+  await check('unduh gagal → tanpa uploadError (bukan bukti nomor putus)', async () => {
+    const { deps } = fakeDeps({ download: async () => ({ ok: false, transient: true, error: 'x' }) })
+    const r = await resolveTemplateHeaderMedia({ ...BASE, template: tpl(), deps })
+    assert.equal(r.ok ? 'ok' : r.uploadError, undefined)
+  })
+
   await check('cache hit → tidak unduh/upload ulang', async () => {
     const { deps, log } = fakeDeps()
     const a = await resolveTemplateHeaderMedia({ ...BASE, template: tpl(), deps })

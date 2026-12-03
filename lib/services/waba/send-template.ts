@@ -16,6 +16,7 @@ import { graphRequest } from './graph'
 import { headerMediaFailureSendCode, mediaKindForHeader } from './header-media'
 import { resolveTemplateHeaderMedia } from './header-media-resolver'
 import { relayEmit } from './realtime'
+import { SESSION_ERROR, isAccessLostError, markSessionError } from './session-health'
 import {
   buildSendComponents,
   hasExplicitHeaderMedia,
@@ -100,6 +101,23 @@ export async function sendCloudTemplate(input: SendCloudTemplateInput): Promise<
         token: credRes.creds.token,
       })
       if (!media.ok) {
+        // Upload ditolak karena token mati / nomor putus → tangani seperti
+        // kirim pesan (sesi ERROR), jangan menyalahkan media template.
+        const up = media.uploadError
+        const accessLost = up ? isAccessLostError(up, session.phoneNumberId) : false
+        if (up && (accessLost || up.code === 190 || up.httpStatus === 401)) {
+          return handleMetaError({
+            code: up.code,
+            httpStatus: up.httpStatus,
+            message: up.message,
+            accessLost,
+            sessionId: session.id,
+            userId: session.userId,
+            wabaId: session.wabaId,
+            templateId: template.id,
+            to,
+          })
+        }
         return { success: false, error: media.error, code: headerMediaFailureSendCode(media.transient) }
       }
       if (media.header) params = { ...input.params, header: media.header }
@@ -136,6 +154,7 @@ export async function sendCloudTemplate(input: SendCloudTemplateInput): Promise<
         code: res.error.code,
         httpStatus: res.error.httpStatus,
         message: res.error.message,
+        accessLost: isAccessLostError(res.error, session.phoneNumberId),
         sessionId: session.id,
         userId: session.userId,
         wabaId: session.wabaId,
@@ -255,6 +274,7 @@ async function handleMetaError(ctx: {
   code?: number
   httpStatus?: number
   message: string
+  accessLost: boolean
   sessionId: string
   userId: string
   wabaId: string
@@ -267,13 +287,13 @@ async function handleMetaError(ctx: {
   if ((ctx.code !== undefined && ctx.code === 190) || ctx.httpStatus === 401) {
     // lastError tampil di tooltip kartu sesi — copy ramah; raw Meta ke log.
     console.error(`[waba/send-template] token ditolak sesi ${ctx.sessionId}: ${ctx.message}`)
-    await prisma.whatsappSession
-      .update({
-        where: { id: ctx.sessionId },
-        data: { status: 'ERROR', lastError: 'Token Meta ditolak — hubungkan ulang nomor via Embedded Signup' },
-      })
-      .catch(() => undefined)
-    return { success: false, error: 'Token Meta ditolak — hubungkan ulang nomor via Embedded Signup', code: 'TOKEN_INVALID' }
+    await markSessionError(ctx.sessionId, SESSION_ERROR.TOKEN_REJECTED)
+    return { success: false, error: SESSION_ERROR.TOKEN_REJECTED, code: 'TOKEN_INVALID' }
+  }
+  if (ctx.accessLost) {
+    console.error(`[waba/send-template] akses nomor hilang sesi ${ctx.sessionId}: ${ctx.message}`)
+    await markSessionError(ctx.sessionId, SESSION_ERROR.ACCESS_LOST)
+    return { success: false, error: SESSION_ERROR.ACCESS_LOST, code: 'SESSION_UNAVAILABLE' }
   }
   if (ctx.code === 132015) {
     await prisma.wabaTemplate
@@ -295,5 +315,6 @@ async function handleMetaError(ctx: {
   if (mapped) {
     return { success: false, error: `${mapped.message}${suffix}`, code: mapped.code }
   }
+  console.error(`[waba/send-template] ditolak sesi ${ctx.sessionId} code=${ctx.code ?? '-'}: ${ctx.message}`)
   return { success: false, error: `Meta menolak pesan: ${ctx.message}${suffix}`, code: 'META_ERROR' }
 }

@@ -9,6 +9,8 @@ import { prisma } from '@/lib/prisma'
 
 import { applyRecipientStatusByMessage } from '@/lib/services/broadcast/recipient-status'
 
+import { recordFollowUpDeliveryFailure } from '@/lib/services/followup-delivery-failure'
+
 import { emitWebhookEvent } from '@/lib/services/webhooks/dispatch'
 
 import { markMarketingOptOut, reconcileFromStatus } from './billing-reconcile'
@@ -31,6 +33,10 @@ const TARGET: Record<string, MessageStatus> = {
 
 // Customer memilih berhenti menerima pesan marketing.
 const MARKETING_OPT_OUT_ERROR = 131050
+
+// Webhook `failed` bisa mendahului pengirim yang masih menulis externalMsgId
+// & log SENT follow-up; beri jeda supaya koreksinya tidak meleset.
+const FOLLOWUP_SETTLE_MS = 5_000
 
 export async function handleStatuses(
   phoneNumberId: string,
@@ -83,10 +89,29 @@ async function processOne(
   }
 
   const errInfo = status.errors?.[0]
+  const msg =
+    kind === 'failed' || updated.count > 0
+      ? await prisma.message.findUnique({
+          where: { externalMsgId: status.id },
+          select: { id: true, broadcastRecipientId: true },
+        })
+      : null
   if (kind === 'failed') {
     console.error(
       `[waba/statuses] pesan gagal wamid=${status.id} code=${errInfo?.code ?? '-'} ${errInfo?.title ?? ''} ${errInfo?.error_data?.details ?? ''}`,
     )
+    // Antrian follow-up sudah terlanjur SENT → koreksi jadi FAILED + notifikasi.
+    // Pesan broadcast dilewati. Message boleh tidak ada: follow-up free-text
+    // tidak menyimpan Message di jalur ini.
+    if (!msg?.broadcastRecipientId) {
+      setTimeout(() => {
+        recordFollowUpDeliveryFailure({
+          userId: session.userId,
+          externalMsgId: status.id,
+          error: errInfo,
+        }).catch((err) => console.error('[waba/statuses] koreksi follow-up gagal:', err))
+      }, FOLLOWUP_SETTLE_MS)
+    }
     if (errInfo?.code === MARKETING_OPT_OUT_ERROR && status.recipient_id) {
       await markMarketingOptOut({
         userId: session.userId,
@@ -108,16 +133,10 @@ async function processOne(
 
   // Progres BroadcastRecipient (delivered/read/failed) — hanya bila Message
   // ini bagian broadcast Cloud API (no-op untuk yang lain).
-  if (updated.count > 0) {
-    const msg = await prisma.message.findUnique({
-      where: { externalMsgId: status.id },
-      select: { id: true, broadcastRecipientId: true },
+  if (updated.count > 0 && msg?.broadcastRecipientId) {
+    await applyRecipientStatusByMessage(msg.id, kind as 'delivered' | 'read' | 'failed', {
+      code: errInfo?.code,
+      message: errInfo?.error_data?.details ?? errInfo?.title ?? errInfo?.message,
     })
-    if (msg?.broadcastRecipientId) {
-      await applyRecipientStatusByMessage(msg.id, kind as 'delivered' | 'read' | 'failed', {
-        code: errInfo?.code,
-        message: errInfo?.error_data?.details ?? errInfo?.title ?? errInfo?.message,
-      })
-    }
   }
 }

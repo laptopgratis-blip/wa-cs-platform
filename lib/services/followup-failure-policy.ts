@@ -21,10 +21,11 @@ const MAX_REASON_CHARS = 400
  * TEMPLATE  = konfigurasi follow-up/Template Meta (semua kiriman berikutnya ikut gagal)
  * SENDER    = nomor pengirim tidak terhubung (semua follow-up tertahan)
  * CREDIT    = saldo Kredit Pesan habis
+ * META_BILLING = tagihan/metode pembayaran WABA di Meta bermasalah (131042)
  * CUSTOMER  = khusus satu pelanggan/pesanan (data kosong) — tanpa notifikasi
  * OTHER     = gagal transmisi generik setelah retry habis
  */
-export type FollowUpFailureScope = 'TEMPLATE' | 'SENDER' | 'CREDIT' | 'CUSTOMER' | 'OTHER'
+export type FollowUpFailureScope = 'TEMPLATE' | 'SENDER' | 'CREDIT' | 'META_BILLING' | 'CUSTOMER' | 'OTHER'
 
 export interface FollowUpFailureInput {
   code?: SmartSendCode
@@ -209,6 +210,12 @@ const SCOPE_COPY: Record<Exclude<FollowUpFailureScope, 'CUSTOMER'>, ScopeCopy> =
     title: 'Follow-up tertahan: Kredit Pesan habis',
     closing: 'Top up Kredit Pesan supaya follow-up via Template Meta terkirim lagi.',
     link: () => '/billing',
+  },
+  META_BILLING: {
+    title: 'Follow-up tidak sampai: tagihan WhatsApp di Meta bermasalah',
+    closing:
+      'Lunasi tagihan atau perbarui kartu di WhatsApp Manager (Billing) — pesan template dari nomor ini gagal sampai beres.',
+    link: () => '/whatsapp',
   },
   OTHER: {
     title: 'Follow-up gagal terkirim',

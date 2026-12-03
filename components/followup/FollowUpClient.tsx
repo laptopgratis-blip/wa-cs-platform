@@ -9,7 +9,6 @@
 // /api/integrations/followup/enable untuk auto-seed default templates.
 import {
   AlertCircle,
-  AlertTriangle,
   Ban,
   Clock,
   History,
@@ -23,6 +22,7 @@ import Link from 'next/link'
 import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 
+import { RetryNotice } from '@/components/followup/RetryNotice'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { PageContainer } from '@/components/shared/PageContainer'
@@ -43,8 +43,6 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { fetchJson } from '@/lib/fetch-json'
-import { cn } from '@/lib/utils'
-import { TONES } from '@/lib/ui-tones'
 
 type Tab = 'today' | 'upcoming' | 'history' | 'blacklist'
 
@@ -535,27 +533,6 @@ function QueueList({
   )
 }
 
-// Item PENDING yang sudah pernah gagal — dulu retry tidak terlihat sama
-// sekali sampai akhirnya FAILED. Tampilkan alasan terakhir supaya seller
-// bisa memperbaiki (mis. tautkan Template Meta) sebelum habis percobaan.
-function RetryNotice({
-  reason,
-  retryCount,
-}: {
-  reason: string
-  retryCount: number
-}) {
-  return (
-    <p className={cn('flex items-start gap-1.5 text-xs', TONES.warning.text)}>
-      <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-      <span>
-        Percobaan terakhir gagal{retryCount > 0 ? ` (${retryCount}x)` : ''}:{' '}
-        {reason}
-      </span>
-    </p>
-  )
-}
-
 function LogList({
   loading,
   error,
@@ -597,7 +574,9 @@ function LogList({
               </div>
             </div>
             {log.errorMessage && (
-              <p className="text-destructive text-xs">{log.errorMessage}</p>
+              <p className="text-destructive text-xs">
+                {log.errorMessage.split('\n\n')[0]}
+              </p>
             )}
             <pre className="bg-muted max-h-40 overflow-auto rounded p-2 text-xs whitespace-pre-wrap">
               {log.message}

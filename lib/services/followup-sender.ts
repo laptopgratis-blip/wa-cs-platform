@@ -18,6 +18,11 @@ import {
   loadTemplateSenderNumbers,
   templateSenderFailure,
 } from '@/lib/services/followup-template-sender'
+import {
+  loadOfflineTemplateOwner,
+  rejectedOnlyForMissingTemplate,
+  templateOwnerOfflineFailure,
+} from '@/lib/services/followup-template-owner'
 import { listSenderCandidates, type SenderCandidate } from '@/lib/wa-session'
 import {
   smartSend,
@@ -217,9 +222,12 @@ async function sendQueueItemInner(item: QueueItemForSend): Promise<FollowUpSendR
     template,
     purpose: 'FOLLOWUP',
     source: 'FOLLOWUP',
+    windowPerSession: true,
   })
 
   if (!result.success) {
+    const waiting = await waitForTemplateOwner(item, result, candidates)
+    if (waiting) return waiting
     const explained = withActionableDetail(result, metaTemplateId, Boolean(template))
     return withMissingData(explained, paramMapOf(item), params)
   }
@@ -237,6 +245,28 @@ async function sendQueueItemInner(item: QueueItemForSend): Promise<FollowUpSendR
       .catch(() => undefined)
   }
   return result
+}
+
+/**
+ * Nomor pemilik Template Meta tertaut sedang putus → tunda (transien), jangan
+ * gagal permanen hanya karena nomor cadangan tak punya templatenya.
+ */
+async function waitForTemplateOwner(
+  item: QueueItemForSend,
+  result: SmartSendResult,
+  candidates: readonly SenderCandidate[],
+): Promise<SmartSendResult | null> {
+  // "Kirim dari" dikunci → hanya nomor itu yang boleh; tak ada pemilik lain
+  // yang layak ditunggu.
+  if (item.template.senderSessionId) return null
+  const linked = item.template.metaTemplate
+  if (linked?.status !== 'APPROVED' || !rejectedOnlyForMissingTemplate(result)) return null
+  const owner = await loadOfflineTemplateOwner({
+    userId: item.userId,
+    wabaId: linked.wabaId,
+    connectedNumbers: candidates.map((c) => c.phoneNumber),
+  })
+  return owner ? templateOwnerOfflineFailure({ ...owner, templateName: linked.name, result }) : null
 }
 
 function paramMapOf(item: QueueItemForSend): string[] | null {
