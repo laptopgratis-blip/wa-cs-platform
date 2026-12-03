@@ -2,12 +2,17 @@
 // Kontrak: TIDAK PERNAH throw — bentuk hasil meniru envelope waService
 // supaya dispatcher lib/wa-service.ts bisa mengembalikannya apa adanya.
 
-import { prisma } from '@/lib/prisma'
 import { assertCanSendCloud, type CloudComplianceCode } from './compliance'
 import { getWabaCredentialsBySession } from './credentials'
 import { graphRequest } from './graph'
 import { type FreeformMedia, freeformMessageContent } from './freeform-payload'
 import { uploadCloudMedia } from './media-upload'
+import {
+  SESSION_ERROR,
+  isAccessLostError,
+  markSessionError,
+  recoverSessions,
+} from './session-health'
 
 // Kode error Meta yang berarti token/sesi tidak sehat → sesi di-ERROR-kan.
 const TOKEN_ERROR_CODES = new Set([190])
@@ -129,21 +134,24 @@ export async function sendCloudText(input: {
         console.error(
           `[waba/send] token ditolak sesi ${session.id}: ${message}`,
         )
-        await prisma.whatsappSession
-          .update({
-            where: { id: session.id },
-            data: {
-              status: 'ERROR',
-              lastError:
-                'Token Meta ditolak — hubungkan ulang nomor via Embedded Signup',
-            },
-          })
-          .catch(() => undefined)
+        await markSessionError(session.id, SESSION_ERROR.TOKEN_REJECTED)
         return {
           success: false,
-          error:
-            'Token Meta ditolak — hubungkan ulang nomor via Embedded Signup',
+          error: SESSION_ERROR.TOKEN_REJECTED,
           code: 'TOKEN_INVALID',
+        }
+      }
+      // Nomor tidak ada lagi / akses dicabut di Meta → jangan biarkan sesi
+      // tampil "Terhubung" sementara semua kiriman gagal.
+      if (isAccessLostError(result.error, session.phoneNumberId)) {
+        console.error(
+          `[waba/send] akses nomor hilang sesi ${session.id}: ${message}`,
+        )
+        await markSessionError(session.id, SESSION_ERROR.ACCESS_LOST)
+        return {
+          success: false,
+          error: SESSION_ERROR.ACCESS_LOST,
+          code: 'SESSION_UNAVAILABLE',
         }
       }
       if (code !== undefined && WINDOW_ERROR_CODES.has(code)) {
@@ -153,11 +161,22 @@ export async function sendCloudText(input: {
           code: 'WINDOW_CLOSED',
         }
       }
+      console.error(
+        `[waba/send] ditolak sesi ${session.id} code=${code ?? '-'}: ${message}`,
+      )
       return {
         success: false,
         error: `Meta menolak pesan: ${message}${code ? ` (code ${code})` : ''}`,
         code: 'META_ERROR',
       }
+    }
+
+    // Balasan diterima Meta → pembatasan balasan sudah berakhir (tak ada
+    // webhook "pembatasan dicabut").
+    if (session.status === 'ERROR') {
+      await recoverSessions({ id: session.id }, [
+        SESSION_ERROR.WABA_RESTRICTED,
+      ]).catch((err) => console.error('[waba/send] pemulihan sesi gagal:', err))
     }
 
     return {

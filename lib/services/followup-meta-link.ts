@@ -222,7 +222,13 @@ export function planRelinks(input: {
     const issue = followUpLinkIssue(current, scope)
     if (!current || !issue) continue
 
-    const pick = pickRelinkTarget(current, input.candidates, scope)
+    // WABA lama bisa saja cuma putus sementara: tautan APPROVED hanya boleh
+    // pindah ke padanan yang juga APPROVED (pindah ke DRAFT tak bisa kembali).
+    const pool =
+      issue === 'WABA_INACTIVE' && current.status === 'APPROVED'
+        ? input.candidates.filter((t) => t.status === 'APPROVED')
+        : input.candidates
+    const pick = pickRelinkTarget(current, pool, scope)
     if (!pick.ok) {
       unresolved.push({ followUpTemplateId: fu.id, name: fu.name, from: ref(current), reason: pick.reason })
       continue

@@ -19,6 +19,7 @@ import {
   sendKnowledgeAttachmentCloud,
 } from './knowledge-send'
 import { sendCloudText } from './send'
+import { SESSION_ERROR, recoverSessions } from './session-health'
 import type { WabaChangeValue, WabaInboundMessage } from './types'
 
 export async function handleInboundMessages(
@@ -27,7 +28,14 @@ export async function handleInboundMessages(
 ): Promise<void> {
   const session = await prisma.whatsappSession.findUnique({
     where: { phoneNumberId },
-    select: { id: true, status: true, isActive: true, provider: true },
+    select: {
+      id: true,
+      status: true,
+      isActive: true,
+      provider: true,
+      lastError: true,
+      updatedAt: true,
+    },
   })
   // Sesi tidak dikenal / sudah diputus lokal → abaikan (Meta tetap mengirim
   // webhook sampai unsubscribe). Tetap log supaya salah-routing terlihat.
@@ -49,6 +57,21 @@ export async function handleInboundMessages(
       `[waba/inbound] sesi ${session.id} DISCONNECTED — pesan diabaikan`,
     )
     return
+  }
+
+  // Nomor OFFBOARDED tidak menerima pesan lewat Cloud API, jadi pesan yang
+  // LEBIH BARU dari penandaan = bukti sudah tersambung lagi (jaring pengaman
+  // bila webhook ACCOUNT_RECONNECTED tidak sampai). Pesan lama yang telat
+  // diantar tidak boleh menghidupkan nomor mati.
+  const markedAt = session.updatedAt.getTime()
+  if (
+    session.status === 'ERROR' &&
+    session.lastError === SESSION_ERROR.OFFBOARDED &&
+    value.messages?.some((m) => Number(m.timestamp) * 1000 > markedAt)
+  ) {
+    await recoverSessions({ id: session.id }, [SESSION_ERROR.OFFBOARDED]).catch(
+      (err) => console.error('[waba/inbound] pemulihan sesi gagal:', err),
+    )
   }
 
   for (const message of value.messages ?? []) {

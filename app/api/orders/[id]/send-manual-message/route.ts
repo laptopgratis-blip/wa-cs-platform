@@ -136,7 +136,11 @@ export async function POST(req: Request, { params }: Params) {
     // wa-service tercatat SENT palsu. smartSend mengembalikan success nyata.
     const sendResult = send.success
       ? { ok: true as const }
-      : { ok: false as const, error: send.error ?? 'Gagal kirim' }
+      : {
+          ok: false as const,
+          error: send.error ?? 'Gagal kirim',
+          reason: send.detail ?? send.error ?? 'Gagal kirim',
+        }
 
     if (!sendResult.ok) {
       await prisma.followUpLog.create({
@@ -147,7 +151,11 @@ export async function POST(req: Request, { params }: Params) {
           customerPhone: order.customerPhone,
           message: resolved,
           status: 'FAILED',
-          errorMessage: sendResult.error,
+          // Alasan ramah dulu, teks mentah per-sesi menyusul (format = cron).
+          errorMessage:
+            sendResult.error !== sendResult.reason
+              ? `${sendResult.reason}\n\n${sendResult.error}`
+              : sendResult.reason,
           source: 'MANUAL',
         },
       })

@@ -7,7 +7,8 @@ export interface WabaWebhookPayload {
 }
 
 export interface WabaEntry {
-  id: string // WABA ID
+  /** WABA ID — KECUALI event PARTNER_* di `account_update`: portofolio bisnis partner. */
+  id: string
   changes?: WabaChange[]
 }
 
@@ -32,6 +33,17 @@ export interface WabaChangeValue {
   history?: WabaHistoryEntry[]
   /** Coexistence (smb_app_state_sync): kontak dari WA Business App. */
   state_sync?: WabaStateSyncItem[]
+}
+
+/** Isi `account_update` yang dipakai hulao (dok Meta webhooks/reference/account_update). */
+export interface WabaAccountUpdateValue {
+  event?: string
+  /** Hanya event PARTNER_*: WABA yang sebenarnya dimaksud. */
+  waba_info?: { waba_id?: string; owner_business_id?: string }
+  /** DISABLED_UPDATE: DISABLE | REINSTATE | SCHEDULE_FOR_DISABLE. */
+  ban_info?: { waba_ban_state?: string }
+  /** ACCOUNT_RESTRICTION: daftar pembatasan yang sedang berlaku. */
+  restriction_info?: Array<{ restriction_type?: string; expiration?: number }>
 }
 
 // ── Coexistence: sync riwayat (webhook field `history`) ──

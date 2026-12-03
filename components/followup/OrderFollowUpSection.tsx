@@ -7,6 +7,7 @@ import { BellRing, Check, Clock, Loader2, Send } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 
+import { RetryNotice } from '@/components/followup/RetryNotice'
 import { StatusBadge } from '@/components/shared/StatusBadge'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -32,6 +33,9 @@ interface QueueItem {
   scheduledAt: string
   status: string
   resolvedMessage: string
+  // Alasan percobaan terakhir yang gagal (PENDING = sedang menunggu retry).
+  failedReason: string | null
+  retryCount: number
   template: { name: string; trigger: string }
 }
 
@@ -118,32 +122,56 @@ export function OrderFollowUpSection({ orderId }: { orderId: string }) {
         ) : (
           <ul className="max-h-48 space-y-1 overflow-y-auto text-xs">
             {logs.map((l) => (
-              <li key={l.id} className="flex items-center gap-2">
-                <StatusBadge
-                  tone={l.status === 'SENT' ? 'success' : 'danger'}
-                  label={l.status}
-                  icon={l.status === 'SENT' ? Check : undefined}
-                />
-                <span className="text-muted-foreground">
-                  {new Date(l.sentAt).toLocaleString('id-ID')}
-                </span>
-                <span className="line-clamp-1">{l.message.slice(0, 60)}</span>
-                <Badge variant="outline" className="ml-auto">
-                  {l.source}
-                </Badge>
+              <li key={l.id} className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <StatusBadge
+                    tone={l.status === 'SENT' ? 'success' : 'danger'}
+                    label={l.status === 'SENT' ? 'Terkirim' : 'Gagal'}
+                    icon={l.status === 'SENT' ? Check : undefined}
+                  />
+                  <span className="text-muted-foreground">
+                    {new Date(l.sentAt).toLocaleString('id-ID')}
+                  </span>
+                  <span className="line-clamp-1">{l.message.slice(0, 60)}</span>
+                  <Badge variant="outline" className="ml-auto">
+                    {l.source}
+                  </Badge>
+                </div>
+                {l.status !== 'SENT' && l.errorMessage && (
+                  <p className="text-destructive text-xs break-words">
+                    {/* Paragraf pertama = alasan ramah; sisanya rincian teknis. */}
+                    {l.errorMessage.split('\n\n')[0]}
+                  </p>
+                )}
               </li>
             ))}
             {queue
               .filter((q) => q.status === 'PENDING')
               .map((q) => (
-                <li key={q.id} className="flex items-center gap-2">
-                  <Badge variant="outline">
-                    <Clock aria-hidden /> Dijadwal
-                  </Badge>
-                  <span className="text-muted-foreground">
-                    {new Date(q.scheduledAt).toLocaleString('id-ID')}
-                  </span>
-                  <span className="line-clamp-1">{q.template.name}</span>
+                <li key={q.id} className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    {q.failedReason ? (
+                      <StatusBadge
+                        tone="warning"
+                        label="Dicoba lagi"
+                        icon={Clock}
+                      />
+                    ) : (
+                      <Badge variant="outline">
+                        <Clock aria-hidden /> Dijadwal
+                      </Badge>
+                    )}
+                    <span className="text-muted-foreground">
+                      {new Date(q.scheduledAt).toLocaleString('id-ID')}
+                    </span>
+                    <span className="line-clamp-1">{q.template.name}</span>
+                  </div>
+                  {q.failedReason && (
+                    <RetryNotice
+                      reason={q.failedReason}
+                      retryCount={q.retryCount}
+                    />
+                  )}
                 </li>
               ))}
           </ul>

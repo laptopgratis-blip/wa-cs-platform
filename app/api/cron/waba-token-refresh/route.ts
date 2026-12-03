@@ -10,6 +10,9 @@
 // 3) Polling status template (Trek 2B): WABA yang punya template PENDING/
 //    IN_APPEAL > 10 menit atau lastSyncedAt > 6 jam → sync dari Meta. Jaring
 //    pengaman bila webhook template (App-level) tidak sampai.
+// 4) Cek akses nomor: tanya Meta apakah tiap nomor masih bisa diakses. Hilang
+//    → sesi ERROR + notifikasi seller; kembali → dipulihkan. Jaring pengaman
+//    bila webhook account_update (App-level) tidak sampai.
 import { NextResponse } from 'next/server'
 
 import { requireCronAuth } from '@/lib/cron-auth'
@@ -18,6 +21,13 @@ import { prisma } from '@/lib/prisma'
 import { relinkForWaba } from '@/lib/services/followup-meta-relink'
 import { refreshLongLivedToken } from '@/lib/services/waba/oauth'
 import { ensureWebhookOverride } from '@/lib/services/waba/resources'
+import {
+  READABLE_RECOVERS,
+  SESSION_ERROR,
+  checkSessionAccess,
+  markSessionError,
+  recoverSessions,
+} from '@/lib/services/waba/session-health'
 import { syncTemplatesFromMeta } from '@/lib/services/waba/templates-sync'
 
 const REFRESH_BEFORE_MS = 14 * 24 * 60 * 60 * 1000
@@ -59,6 +69,51 @@ async function syncStaleTemplates(): Promise<{ wabas: number; ok: number; failed
     }
   }
   return { wabas: rows.length, ok, failed }
+}
+
+/**
+ * Cek akses tiap nomor (lihat catatan 4). Hanya sesi CONNECTED dan sesi ERROR
+ * yang memang bisa dibuktikan pulih oleh cek ini (akses hilang, token
+ * ditolak) — PAUSED / OFFBOARDED / ERROR sebab lain bukan urusannya.
+ */
+async function checkPhoneAccess(): Promise<{ checked: number; lost: number; recovered: number; unknown: number }> {
+  const sessions = await prisma.whatsappSession.findMany({
+    where: {
+      provider: 'CLOUD_API',
+      isActive: true,
+      wabaTokenEnc: { not: null },
+      phoneNumberId: { not: null },
+      OR: [{ status: 'CONNECTED' }, { status: 'ERROR', lastError: { in: [...READABLE_RECOVERS] } }],
+    },
+    select: { id: true },
+    take: 200,
+  })
+  let lost = 0
+  let recovered = 0
+  let unknown = 0
+  for (const { id } of sessions) {
+    try {
+      // Token dibaca tepat sebelum cek: seller bisa menghubungkan ulang nomor
+      // selagi loop berjalan — token lama akan salah menandai sesi barunya.
+      const s = await prisma.whatsappSession.findUnique({
+        where: { id },
+        select: { phoneNumberId: true, wabaTokenEnc: true },
+      })
+      if (!s?.phoneNumberId || !s.wabaTokenEnc) continue
+      const access = await checkSessionAccess({
+        id,
+        phoneNumberId: s.phoneNumberId,
+        token: decrypt(s.wabaTokenEnc),
+      })
+      if (access === 'LOST') lost += 1
+      else if (access === 'RECOVERED') recovered += 1
+      else if (access === 'UNKNOWN') unknown += 1
+    } catch (err) {
+      unknown += 1
+      console.error(`[cron/waba] cek akses nomor sesi ${id} gagal:`, err)
+    }
+  }
+  return { checked: sessions.length, lost, recovered, unknown }
 }
 
 async function handle(req: Request) {
@@ -127,13 +182,7 @@ async function handle(req: Request) {
         currentToken = decrypt(session.wabaTokenEnc as string)
       } catch {
         failed += 1
-        await prisma.whatsappSession.update({
-          where: { id: session.id },
-          data: {
-            status: 'ERROR',
-            lastError: 'Token WABA tidak bisa didekripsi — hubungkan ulang nomor',
-          },
-        })
+        await markSessionError(session.id, SESSION_ERROR.TOKEN_UNREADABLE)
         continue
       }
 
@@ -149,6 +198,7 @@ async function handle(req: Request) {
               : null, // never-expire
           },
         })
+        await recoverSessions({ id: session.id }, [SESSION_ERROR.TOKEN_EXPIRING, SESSION_ERROR.TOKEN_UNREADABLE])
       } else {
         failed += 1
         console.error(
@@ -156,16 +206,9 @@ async function handle(req: Request) {
         )
         const expiresAt = session.wabaTokenExpiresAt?.getTime() ?? 0
         if (expiresAt - Date.now() < ERROR_BEFORE_MS) {
-          await prisma.whatsappSession.update({
-            where: { id: session.id },
-            data: {
-              status: 'ERROR',
-              // Detail kegagalan (raw, sering Inggris) sudah di console.error
-              // di atas — user cukup tahu aksinya.
-              lastError:
-                'Token Meta hampir kedaluwarsa & refresh gagal — hubungkan ulang via Embedded Signup',
-            },
-          })
+          // Detail kegagalan (raw, sering Inggris) sudah di console.error
+          // di atas — user cukup tahu aksinya.
+          await markSessionError(session.id, SESSION_ERROR.TOKEN_EXPIRING)
         }
       }
     }
@@ -176,12 +219,19 @@ async function handle(req: Request) {
       return { wabas: 0, ok: 0, failed: 1 }
     })
 
+    // ── 4) Cek akses nomor ──
+    const access = await checkPhoneAccess().catch((err) => {
+      console.error('[cron/waba] cek akses nomor gagal:', err)
+      return { checked: 0, lost: 0, recovered: 0, unknown: 0 }
+    })
+
     return NextResponse.json({
       success: true,
       data: {
         webhook: { checked: webhookChecked, repaired: webhookRepaired, failed: webhookFailed },
         token: { candidates: sessions.length, refreshed, failed },
         templates,
+        access,
       },
     })
   } catch (err) {

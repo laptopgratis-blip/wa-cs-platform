@@ -16,7 +16,7 @@
 //
 // Kontrak: NEVER throw.
 
-import { graphRequest, type GraphResult } from './graph'
+import { graphRequest, type GraphResult, type MetaApiError } from './graph'
 import {
   headerMediaRule,
   headerMediaTemporaryMessage,
@@ -53,7 +53,8 @@ export type HeaderMediaDownloadResult =
 /** Hasil refresh komponen template dari Graph. */
 export type HeaderRefreshResult =
   | { ok: true; url: string | null }
-  | { ok: false; transient: boolean; error: string }
+  /** metaError hanya untuk token mati (190/401) — objek hilang di sini = template. */
+  | { ok: false; transient: boolean; error: string; metaError?: MetaApiError }
 
 export interface HeaderMediaResolverDeps {
   download: (url: string, maxBytes: number) => Promise<HeaderMediaDownloadResult>
@@ -73,8 +74,13 @@ export interface HeaderMediaResolverDeps {
 
 export type HeaderMediaResolution =
   | { ok: true; header?: TemplateSendHeaderParam }
-  /** transient=true → layak dicoba lagi (bukan salah template). */
-  | { ok: false; error: string; transient: boolean }
+  /**
+   * transient=true → layak dicoba lagi (bukan salah template). `uploadError` =
+   * error mentah Meta saat upload ke nomor pengirim, atau saat refresh template
+   * ditolak karena token mati — pengirim menilainya (token mati / nomor putus).
+   * Objek hilang saat refresh sengaja TIDAK diisi: itu template, bukan nomor.
+   */
+  | { ok: false; error: string; transient: boolean; uploadError?: MetaApiError }
 
 interface CacheEntry {
   header: TemplateSendHeaderParam
@@ -169,7 +175,13 @@ async function fetchTemplateHeaderUrlFromGraph(metaTemplateId: string, token: st
   )
   if (!res.ok) {
     const code = res.error.code ? ` (code ${res.error.code})` : ''
-    return { ok: false, transient: isTransientGraphError(res.error), error: `${res.error.message}${code}` }
+    const tokenDead = res.error.code === 190 || res.error.httpStatus === 401
+    return {
+      ok: false,
+      transient: isTransientGraphError(res.error),
+      error: `${res.error.message}${code}`,
+      ...(tokenDead ? { metaError: res.error } : {}),
+    }
   }
   return { ok: true, url: parseMetaComponents(res.data.components).headerMediaUrl }
 }
@@ -205,7 +217,12 @@ interface ResolveContext {
 }
 
 /** Gagal sementara (coba lagi) vs permanen (seller harus memperbaiki template). */
-function fail(ctx: ResolveContext, detail: string, transient: boolean, message?: string): HeaderMediaResolution {
+function fail(
+  ctx: ResolveContext,
+  detail: string,
+  transient: boolean,
+  message?: string,
+): Extract<HeaderMediaResolution, { ok: false }> {
   console.error(
     `[waba/header-media] template ${ctx.template.id} (${ctx.template.name ?? '-'}) ` +
       `nomor ${ctx.phoneNumberId}: ${detail} [${transient ? 'sementara' : 'permanen'}]`,
@@ -220,7 +237,7 @@ function downloadFailureIsTransient(r: { status?: number; transient?: boolean })
 
 type DownloadOutcome =
   | { ok: true; bytes: Buffer; contentType: string | null; url: string }
-  | { ok: false; detail: string; transient: boolean }
+  | { ok: false; detail: string; transient: boolean; metaError?: MetaApiError }
 
 /**
  * Unduh URL; bila gagal PERMANEN (403/410 — URL contoh kedaluwarsa), refresh
@@ -240,7 +257,12 @@ async function downloadWithRefresh(ctx: ResolveContext): Promise<DownloadOutcome
   }
   const refreshed = await deps.fetchTemplateHeaderUrl(template.metaTemplateId, ctx.token)
   if (!refreshed.ok) {
-    return { ok: false, transient: refreshed.transient, detail: `${firstDetail}; refresh Graph gagal (${refreshed.error})` }
+    return {
+      ok: false,
+      transient: refreshed.transient,
+      detail: `${firstDetail}; refresh Graph gagal (${refreshed.error})`,
+      metaError: refreshed.metaError,
+    }
   }
   const fresh = refreshed.url
   if (!fresh) return { ok: false, transient: false, detail: `${firstDetail}; refresh Graph tak memberi URL contoh` }
@@ -266,7 +288,10 @@ async function downloadWithRefresh(ctx: ResolveContext): Promise<DownloadOutcome
 
 async function resolveFresh(ctx: ResolveContext, key: string): Promise<HeaderMediaResolution> {
   const dl = await downloadWithRefresh(ctx)
-  if (!dl.ok) return fail(ctx, dl.detail, dl.transient)
+  if (!dl.ok) {
+    const failure = fail(ctx, dl.detail, dl.transient)
+    return dl.metaError ? { ...failure, uploadError: dl.metaError } : failure
+  }
 
   const rule = headerMediaRule(ctx.kind)
   if (dl.bytes.length === 0 || dl.bytes.length > rule.maxBytes) {
@@ -289,12 +314,13 @@ async function resolveFresh(ctx: ResolveContext, key: string): Promise<HeaderMed
     // 5xx/429/timeout/kode rate-limit = gangguan Meta → coba lagi; 4xx lain
     // (format/param ditolak) tak sembuh dengan retry → unggah ulang media.
     const transient = isTransientGraphError(up.error)
-    return fail(
+    const failure = fail(
       ctx,
       `upload media ke Meta gagal: ${up.error.message}${up.error.code ? ` (code ${up.error.code})` : ''}`,
       transient,
       transient ? `${rule.label} header template gagal diunggah ke Meta — coba lagi beberapa saat lagi` : undefined,
     )
+    return { ...failure, uploadError: up.error }
   }
 
   const header: TemplateSendHeaderParam = { type: ctx.kind, mediaId: up.data.id, ...(filename ? { filename } : {}) }

@@ -229,6 +229,19 @@ check('tautan sehat tidak disentuh', () => {
   const plan = planRelinks({ followUps: [healthy], candidates: newTemplates, activeWabaIds: [NEW_WABA] })
   assert.deepEqual(plan, { changes: [], unresolved: [] })
 })
+check('WABA lama putus sementara: tautan APPROVED tidak pindah ke padanan DRAFT/PENDING', () => {
+  const current = tpl({ id: 'lama', wabaId: OLD_WABA, name: 'welcome' })
+  const fu: RelinkFollowUpRow = { id: 'f', name: 'welcome', metaParamMap: mapFor(3), metaTemplate: current }
+  const planWith = (status: string) =>
+    planRelinks({
+      followUps: [fu],
+      candidates: [tpl({ id: 'baru', name: 'welcome', status })],
+      activeWabaIds: [NEW_WABA],
+    })
+  assert.equal(planWith('DRAFT').changes.length, 0)
+  assert.equal(planWith('PENDING').changes.length, 0)
+  assert.equal(planWith('APPROVED').changes.length, 1)
+})
 check('tanpa padanan → masuk unresolved dengan alasan', () => {
   const plan = planRelinks({ followUps: arliFollowUps.slice(0, 1), candidates: [], activeWabaIds: [NEW_WABA] })
   assert.equal(plan.changes.length, 0)
