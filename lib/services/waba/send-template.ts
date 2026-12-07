@@ -295,6 +295,8 @@ async function handleMetaError(ctx: {
     await markSessionError(ctx.sessionId, SESSION_ERROR.ACCESS_LOST)
     return { success: false, error: SESSION_ERROR.ACCESS_LOST, code: 'SESSION_UNAVAILABLE' }
   }
+  // 131031 pada template sengaja TIDAK meng-ERROR-kan sesi: bisa pembatasan
+  // parsial (inisiasi bisnis saja) — lihat deliveryHealthAction.
   if (ctx.code === 132015) {
     await prisma.wabaTemplate
       .update({ where: { id: ctx.templateId }, data: { status: 'PAUSED' } })

@@ -30,6 +30,8 @@ export const SESSION_ERROR = {
   WABA_DISABLED: 'WhatsApp Business Account dinonaktifkan oleh Meta',
   WABA_RESTRICTED:
     'WhatsApp Business Account dibatasi Meta — cek WhatsApp Manager',
+  WABA_LOCKED:
+    'WhatsApp Business Account dikunci Meta (kode 131031), semua pesan keluar ditolak — cek Kualitas Akun di Business Support Home lalu ajukan banding; menghubungkan ulang nomor tidak membuka kunci ini',
 } as const
 
 // Alasan yang pulih hanya karena Graph API bisa dibaca / token tersegarkan.
@@ -49,8 +51,13 @@ const TOKEN_ERROR_CODE = 190
 const INVALID_PARAMETER_CODE = 100
 // Dok Meta: 133010 = nomor tidak terdaftar di Cloud API, 33 = nomor dihapus.
 // Kode level akun/izin (131031, 131005, 10, 200) sengaja TIDAK di sini —
-// bisa muncul pada nomor sehat.
+// bukan tanda nomor hilang (131031 punya alasan sendiri: WABA_LOCKED).
 const NUMBER_GONE_CODES: ReadonlySet<number> = new Set([133010, 33])
+// Dok Meta: 131031 = akun dikunci (pelanggaran kebijakan / data verifikasi
+// tak cocok). Pada POST /messages & webhook statuses artinya semua kiriman
+// ditolak; PIN salah saat /register juga 131031, tapi jalur itu tidak
+// memanggil modul ini.
+export const WABA_LOCKED_CODE = 131031
 const OBJECT_MISSING_SUBCODE = 33
 const OBJECT_MISSING_TEXT =
   /does not exist, cannot be loaded due to missing permissions/i
@@ -64,6 +71,8 @@ export interface SessionHealthDb {
         wabaId?: string
         provider: 'CLOUD_API'
         lastError?: { in: string[] }
+        updatedAt?: { lt: Date }
+        OR?: Array<{ lastError: null } | { lastError: { not: string } }>
         status: 'ERROR' | { notIn: Array<'ERROR' | 'DISCONNECTED'> }
       }
       data: { status: 'ERROR' | 'CONNECTED'; lastError: string | null }
@@ -140,8 +149,15 @@ export async function markSessionError(
     })
     if (transition.count === 0) {
       if (WEAK_REASONS.has(reason)) return
+      // Alasan sama tidak ditulis ulang: setiap tulis memajukan updatedAt,
+      // patokan bukti pulih (recoverAfterDelivery).
       await db.whatsappSession.updateMany({
-        where: { id: sessionId, provider: 'CLOUD_API', status: 'ERROR' },
+        where: {
+          id: sessionId,
+          provider: 'CLOUD_API',
+          status: 'ERROR',
+          OR: [{ lastError: null }, { lastError: { not: reason } }],
+        },
         data,
       })
       return
@@ -194,11 +210,15 @@ async function notifySessionError(
   })
 }
 
-/** Pulihkan sesi yang ERROR karena salah satu `reasons` (sama persis). */
+/**
+ * Pulihkan sesi yang ERROR karena salah satu `reasons` (sama persis).
+ * `changedBefore`: hanya bila ERROR itu ditetapkan sebelum waktu ini.
+ */
 export async function recoverSessions(
   target: { id: string } | { wabaId: string },
   reasons: readonly string[],
   db: SessionHealthDb = prisma,
+  opts: { changedBefore?: Date } = {},
 ): Promise<number> {
   const { count } = await db.whatsappSession.updateMany({
     where: {
@@ -206,10 +226,94 @@ export async function recoverSessions(
       provider: 'CLOUD_API',
       status: 'ERROR',
       lastError: { in: [...reasons] },
+      ...(opts.changedBefore ? { updatedAt: { lt: opts.changedBefore } } : {}),
     },
     data: { status: 'CONNECTED', lastError: null },
   })
   return count
+}
+
+export type DeliveryHealthAction = 'MARK_LOCKED' | 'RECOVER_LOCKED' | null
+
+/** Bahan keputusan untuk satu status webhook pesan keluar. */
+export interface DeliveryEvidence {
+  kind: string
+  errorCode?: number
+  /** Baris Message milik wamid itu; null = tidak tersimpan (mis. follow-up). */
+  message: {
+    createdAt: Date
+    templateId: string | null
+    source: string | null
+  } | null
+  /** Potret sesi saat webhook diproses. */
+  session: { status: string; lastError: string | null; updatedAt: Date }
+}
+
+// Echo coexistence: pesan yang diketik owner di WA Business App. Lolos
+// walau API dikunci, jadi bukan bukti pulih.
+const ECHO_SOURCE = 'WA_DIRECT'
+
+/**
+ * Dampak satu status webhook pesan keluar ke kesehatan sesi. PURE.
+ * Meta menerima kiriman (wamid) lalu baru menolaknya lewat status `failed`
+ * 131031, jadi error kirim saja tidak cukup untuk mendeteksi akun dikunci.
+ *
+ * Tandai hanya dari pesan free-form tersimpan: 131031 pada template bisa
+ * berasal dari pembatasan parsial (pesan inisiasi bisnis saja) — balasan
+ * dalam window masih jalan, jadi sesi tidak boleh dicap "semua ditolak".
+ * Status gagal yang telat untuk pesan yang lebih tua dari perubahan sesi
+ * terakhir (mis. baru pulih) diabaikan.
+ *
+ * Tak ada webhook "kunci dibuka": bukti pulihnya pesan kiriman hulao yang
+ * sampai ke customer (`delivered`/`read`). `sent` belum bukti — penolakan
+ * menyusul. Umur pesan vs waktu dikunci dicek atomik di recoverAfterDelivery.
+ */
+export function deliveryHealthAction(e: DeliveryEvidence): DeliveryHealthAction {
+  const { kind, message, session } = e
+  if (kind === 'failed') {
+    if (e.errorCode !== WABA_LOCKED_CODE || !message || message.templateId) {
+      return null
+    }
+    const stale =
+      session.status !== 'ERROR' && message.createdAt < session.updatedAt
+    return stale ? null : 'MARK_LOCKED'
+  }
+  if (kind !== 'delivered' && kind !== 'read') return null
+  const locked =
+    session.status === 'ERROR' && session.lastError === SESSION_ERROR.WABA_LOCKED
+  return locked && message && message.source !== ECHO_SOURCE
+    ? 'RECOVER_LOCKED'
+    : null
+}
+
+/**
+ * Pesan yang dibuat pada `sentAt` sampai ke customer → kunci akun sudah
+ * dibuka. Hanya pesan yang dibuat SETELAH sesi dikunci yang dihitung
+ * (status delivered telat untuk pesan lama bukan bukti). NEVER throw.
+ */
+export async function recoverAfterDelivery(
+  sessionId: string,
+  sentAt: Date,
+  db: SessionHealthDb = prisma,
+): Promise<boolean> {
+  try {
+    const n = await recoverSessions(
+      { id: sessionId },
+      [SESSION_ERROR.WABA_LOCKED],
+      db,
+      { changedBefore: sentAt },
+    )
+    if (n > 0) {
+      console.log(`[waba/session-health] sesi ${sessionId} pulih: pesan kembali terkirim`)
+    }
+    return n > 0
+  } catch (err) {
+    console.error(
+      `[waba/session-health] gagal memulihkan sesi ${sessionId}:`,
+      err,
+    )
+    return false
+  }
 }
 
 /** Alasan ERROR yang gugur bila nomor terbaca lagi dengan token tersimpan. */

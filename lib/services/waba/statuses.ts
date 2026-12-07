@@ -3,6 +3,8 @@
 // out-of-order / dobel); FAILED hanya dari status non-READ.
 // Trek 2B: rekonsiliasi Kredit Pesan dari `pricing` (sebelum early-return
 // `sent`), opt-out 131050, dan progres BroadcastRecipient.
+// Kesehatan sesi: failed 131031 = akun dikunci Meta → sesi ERROR; pesan yang
+// dikirim sesudahnya sampai ke customer → pulih (session-health.ts).
 
 import type { MessageStatus } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
@@ -15,6 +17,12 @@ import { emitWebhookEvent } from '@/lib/services/webhooks/dispatch'
 
 import { markMarketingOptOut, reconcileFromStatus } from './billing-reconcile'
 import { relayEmit } from './realtime'
+import {
+  SESSION_ERROR,
+  deliveryHealthAction,
+  markSessionError,
+  recoverAfterDelivery,
+} from './session-health'
 import type { WabaChangeValue, WabaStatusUpdate } from './types'
 
 // Status yang boleh ditimpa oleh status baru (rank lebih rendah saja).
@@ -44,7 +52,13 @@ export async function handleStatuses(
 ): Promise<void> {
   const session = await prisma.whatsappSession.findUnique({
     where: { phoneNumberId },
-    select: { id: true, userId: true },
+    select: {
+      id: true,
+      userId: true,
+      status: true,
+      lastError: true,
+      updatedAt: true,
+    },
   })
   if (!session) return
 
@@ -57,8 +71,16 @@ export async function handleStatuses(
   }
 }
 
+interface StatusSession {
+  id: string
+  userId: string
+  status: string
+  lastError: string | null
+  updatedAt: Date
+}
+
 async function processOne(
-  session: { id: string; userId: string },
+  session: StatusSession,
   status: WabaStatusUpdate,
 ): Promise<void> {
   const kind = status.status ?? ''
@@ -93,9 +115,21 @@ async function processOne(
     kind === 'failed' || updated.count > 0
       ? await prisma.message.findUnique({
           where: { externalMsgId: status.id },
-          select: { id: true, broadcastRecipientId: true },
+          select: {
+            id: true,
+            broadcastRecipientId: true,
+            createdAt: true,
+            templateId: true,
+            source: true,
+          },
         })
       : null
+  const health = deliveryHealthAction({
+    kind,
+    errorCode: errInfo?.code,
+    message: msg,
+    session,
+  })
   if (kind === 'failed') {
     console.error(
       `[waba/statuses] pesan gagal wamid=${status.id} code=${errInfo?.code ?? '-'} ${errInfo?.title ?? ''} ${errInfo?.error_data?.details ?? ''}`,
@@ -111,6 +145,9 @@ async function processOne(
           error: errInfo,
         }).catch((err) => console.error('[waba/statuses] koreksi follow-up gagal:', err))
       }, FOLLOWUP_SETTLE_MS)
+    }
+    if (health === 'MARK_LOCKED') {
+      await markSessionError(session.id, SESSION_ERROR.WABA_LOCKED)
     }
     if (errInfo?.code === MARKETING_OPT_OUT_ERROR && status.recipient_id) {
       await markMarketingOptOut({
@@ -129,6 +166,11 @@ async function processOne(
         status: 'FAILED',
       })
     }
+  }
+
+  // Query pemulihan hanya untuk sesi yang memang sedang dikunci.
+  if (health === 'RECOVER_LOCKED' && msg) {
+    await recoverAfterDelivery(session.id, msg.createdAt)
   }
 
   // Progres BroadcastRecipient (delivered/read/failed) — hanya bila Message
