@@ -7,13 +7,11 @@
 
 import {
   DisconnectReason,
-  fetchLatestBaileysVersion,
   makeWASocket,
   proto,
   useMultiFileAuthState,
   type WAMessage,
   type WASocket,
-  type WAVersion,
 } from 'baileys'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -31,13 +29,15 @@ import { resolveKnowledgeAttachmentUrl } from './knowledge-attachment.js'
 import { phoneToSendJid, resolvePhoneNumber } from './lib/jid-resolver.js'
 import { isStaleSocketEvent } from './socket-guard.js'
 import { tokenChecker } from './token-checker.js'
+import { createWaVersionProvider } from './wa-version.js'
 
-// Cache version Baileys di module-level. fetchLatestBaileysVersion() HTTP
-// ke GitHub setiap call — bisa 1-5s lat. Cache 1 jam, refresh background.
-// Kalau call pertama belum selesai, semua connect await Promise yang sama.
-const BAILEYS_VERSION_TTL_MS = 60 * 60 * 1000
-let cachedVersion: { value: WAVersion | undefined; fetchedAt: number } | null = null
-let inflightVersionFetch: Promise<WAVersion | undefined> | null = null
+// Versi WhatsApp Web untuk makeWASocket — aturan fallback & cache di
+// wa-version.ts. Satu provider per proses: semua sesi berbagi satu fetch.
+const waVersion = createWaVersionProvider()
+
+// WhatsApp menolak koneksi ("Connection Failure"). Penyebab tersering: versi
+// WhatsApp Web yang dipakai sudah tidak diterima (kasus 2026-12-06).
+const CONNECTION_FAILURE_CODE = 405
 
 // ── Konstanta reconnect & antrian pesan ─────────────────────────────────────
 // Backoff eksponensial untuk reconnect non-restartRequired: 1.5s → 3s → 6s →
@@ -83,32 +83,6 @@ const MAX_DRAIN_ROUNDS = 3
 // yang hang (mis. internal API tak responsif), lock `inFlight` kontak bisa
 // terkunci permanen → kontak tak pernah dibalas lagi. Saat timeout, lock dilepas.
 const PIPELINE_TIMEOUT_MS = 90_000
-
-async function getBaileysVersionCached(): Promise<WAVersion | undefined> {
-  const now = Date.now()
-  if (cachedVersion && now - cachedVersion.fetchedAt < BAILEYS_VERSION_TTL_MS) {
-    return cachedVersion.value
-  }
-  if (inflightVersionFetch) return inflightVersionFetch
-  inflightVersionFetch = (async () => {
-    try {
-      // Timeout 3 detik supaya tidak block ke koneksi WA — Baileys fallback ke
-      // versi bawaan kalau undefined.
-      const fetched = await Promise.race([
-        fetchLatestBaileysVersion().then((r) => r.version),
-        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 3000)),
-      ])
-      cachedVersion = { value: fetched, fetchedAt: Date.now() }
-      return fetched
-    } catch {
-      cachedVersion = { value: undefined, fetchedAt: Date.now() }
-      return undefined
-    } finally {
-      inflightVersionFetch = null
-    }
-  })()
-  return inflightVersionFetch
-}
 
 // Build cost fields untuk saveMessage dari real usage AI provider + hasil
 // chargeCsReply yang sudah dihitung server (tokensCharged, apiCostRp,
@@ -285,7 +259,7 @@ export class WaManager {
   // double-socket: dua caller connect() bersamaan (mis. user klik connect +
   // auto-reconnect) dapat promise yang SAMA — tanpa ini, await di antara guard
   // idempoten dan sessions.set bisa bikin dua makeWASocket untuk satu sesi.
-  // Pola sama dengan getBaileysVersionCached di atas.
+  // Pola sama dengan `inflight` di wa-version.ts.
   private connectPromises = new Map<string, Promise<SessionState>>()
 
   // Mulai (atau lanjutkan) satu sesi. Idempoten — kalau sudah jalan, return state saat ini.
@@ -309,9 +283,10 @@ export class WaManager {
     await fs.mkdir(folder, { recursive: true })
 
     const { state: authState, saveCreds } = await useMultiFileAuthState(folder)
-    // Pakai cached version (lihat getBaileysVersionCached di atas). Hindari
-    // HTTP GitHub call setiap session baru — bottleneck utama QR latency.
-    const version = await getBaileysVersionCached()
+    // Versi ter-cache (wa-version.ts). undefined = biarkan Baileys memakai
+    // versi bawaannya — JANGAN kirim `version: undefined` (menimpa default
+    // Baileys lalu crash "reading 'join'").
+    const version = await waVersion.get()
 
     const entry: SessionEntry = existing ?? {
       state: this.makeInitialState(sessionId),
@@ -338,7 +313,7 @@ export class WaManager {
 
     const sock = makeWASocket({
       auth: authState,
-      version,
+      ...(version ? { version } : {}),
       printQRInTerminal: false,
       browser: ['Hulao', 'Chrome', '1.0.0'],
       syncFullHistory: false,
@@ -528,6 +503,8 @@ export class WaManager {
         // dihitung sebagai kegagalan. Reason lain: exponential backoff +
         // jitter, stop setelah MAX_RECONNECT_ATTEMPTS percobaan beruntun.
         const isRestartRequired = reasonCode === DisconnectReason.restartRequired
+        // Ditolak WhatsApp: ambil versi ulang sebelum percobaan berikutnya.
+        if (reasonCode === CONNECTION_FAILURE_CODE) waVersion.invalidate(version)
         if (isRestartRequired) entry.restartStreak += 1
         // 515 masih dalam batas streak = langkah normal pasca-pairing.
         // Lewat batas = loop tidak konvergen → perlakukan sebagai kegagalan
