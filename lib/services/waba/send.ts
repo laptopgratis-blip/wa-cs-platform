@@ -9,6 +9,7 @@ import { type FreeformMedia, freeformMessageContent } from './freeform-payload'
 import { uploadCloudMedia } from './media-upload'
 import {
   SESSION_ERROR,
+  WABA_LOCKED_CODE,
   isAccessLostError,
   markSessionError,
   recoverSessions,
@@ -164,6 +165,11 @@ export async function sendCloudText(input: {
       console.error(
         `[waba/send] ditolak sesi ${session.id} code=${code ?? '-'}: ${message}`,
       )
+      // Biasanya 131031 datang lewat webhook statuses; bila Meta langsung
+      // menolak, tandai juga. Sesi lain milik seller tetap jadi kandidat.
+      if (code === WABA_LOCKED_CODE) {
+        await markSessionError(session.id, SESSION_ERROR.WABA_LOCKED)
+      }
       return {
         success: false,
         error: `Meta menolak pesan: ${message}${code ? ` (code ${code})` : ''}`,

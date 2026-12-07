@@ -6,11 +6,14 @@ import assert from 'node:assert/strict'
 import { decideAccountEvent, targetWabaId } from './account-update'
 import type { MetaApiError } from './graph'
 import {
+  type DeliveryEvidence,
   SESSION_ERROR,
   type SessionHealthDb,
   checkSessionAccess,
+  deliveryHealthAction,
   isAccessLostError,
   markSessionError,
+  recoverAfterDelivery,
   recoverSessions,
 } from './session-health'
 
@@ -39,6 +42,7 @@ interface Row {
   lastError: string | null
   displayName: string | null
   phoneNumber: string | null
+  updatedAt: Date
 }
 const row = (o: Partial<Row> = {}): Row => ({
   id: 's1',
@@ -48,11 +52,14 @@ const row = (o: Partial<Row> = {}): Row => ({
   lastError: null,
   displayName: 'CS Bella',
   phoneNumber: '6285173055884',
+  updatedAt: new Date('2026-12-07T09:43:00Z'),
   ...o,
 })
 
 function fakeDb(initial: Row[]) {
   let rows = initial
+  // Meniru Prisma @updatedAt: baris yang ter-update maju ke jam ini.
+  const clock = { now: new Date('2026-12-07T09:43:00Z') }
   const notifs: Array<{
     userId: string
     title: string
@@ -67,11 +74,20 @@ function fakeDb(initial: Row[]) {
           (where.wabaId === undefined || r.wabaId === where.wabaId) &&
           (where.lastError === undefined ||
             where.lastError.in.includes(r.lastError ?? '')) &&
+          (where.updatedAt === undefined || r.updatedAt < where.updatedAt.lt) &&
+          (where.OR === undefined ||
+            where.OR.some((c) =>
+              c.lastError === null
+                ? r.lastError === null
+                : r.lastError !== null && r.lastError !== c.lastError.not,
+            )) &&
           (typeof where.status === 'string'
             ? r.status === where.status
             : !where.status.notIn.includes(r.status as never))
         const count = rows.filter(hit).length
-        rows = rows.map((r) => (hit(r) ? { ...r, ...data } : r))
+        rows = rows.map((r) =>
+          hit(r) ? { ...r, ...data, updatedAt: clock.now } : r,
+        )
         return { count }
       },
       async findUnique({ where }) {
@@ -95,7 +111,12 @@ function fakeDb(initial: Row[]) {
       },
     },
   }
-  return { db, notifs, get: (id = 's1') => rows.find((r) => r.id === id) }
+  return {
+    db,
+    notifs,
+    clock,
+    get: (id = 's1') => rows.find((r) => r.id === id),
+  }
 }
 
 async function main() {
@@ -273,6 +294,147 @@ async function main() {
     assert.equal(t.get('s2')?.status, 'ERROR')
   })
 
+  console.log('session-health: akun dikunci Meta (131031)')
+
+  // Kasus Eprom/Rolax 2026-12-07: 131031 datang ASINKRON lewat webhook
+  // statuses (failed), bukan error saat kirim — sesi dulu tetap "Terhubung".
+  const T_LOCK = new Date('2026-12-07T09:43:00Z')
+  type Snap = DeliveryEvidence['session']
+  type Msg = DeliveryEvidence['message']
+  const msgAt = (iso: string, o: { templateId?: string; source?: string } = {}): Msg => ({
+    createdAt: new Date(iso),
+    templateId: o.templateId ?? null,
+    source: o.source ?? 'AI',
+  })
+  const connected: Snap = { status: 'CONNECTED', lastError: null, updatedAt: T_LOCK }
+  const locked: Snap = {
+    status: 'ERROR',
+    lastError: SESSION_ERROR.WABA_LOCKED,
+    updatedAt: T_LOCK,
+  }
+  const failed = (message: Msg, session: Snap = connected, errorCode = 131031) =>
+    deliveryHealthAction({ kind: 'failed', errorCode, message, session })
+  const delivered = (message: Msg, session: Snap = locked, kind = 'delivered') =>
+    deliveryHealthAction({ kind, message, session })
+
+  await check('balasan free-form gagal 131031 → tandai sesi dikunci', () => {
+    assert.equal(failed(msgAt('2026-12-07T09:45:00Z')), 'MARK_LOCKED')
+  })
+  await check('status failed kode lain → tidak menyentuh sesi', () => {
+    assert.equal(failed(msgAt('2026-12-07T09:45:00Z'), connected, 131042), null)
+    assert.equal(failed(msgAt('2026-12-07T09:45:00Z'), connected, 131026), null)
+  })
+  await check(
+    '131031 pada TEMPLATE → tidak dicap terkunci (bisa pembatasan parsial)',
+    () => {
+      assert.equal(failed(msgAt('2026-12-07T09:45:00Z', { templateId: 't1' })), null)
+    },
+  )
+  await check('131031 tanpa baris Message (jenis tak diketahui) → tidak menandai', () => {
+    assert.equal(failed(null), null)
+  })
+  await check(
+    'failed 131031 telat untuk pesan lebih tua dari pemulihan → diabaikan',
+    () => {
+      // Sesi pulih 09:43; status gagal pesan 09:20 baru datang (retry Meta).
+      assert.equal(failed(msgAt('2026-12-07T09:20:00Z')), null)
+    },
+  )
+  await check('sesi ERROR sebab lain + failed 131031 → tetap ditandai', () => {
+    const offboarded: Snap = { ...locked, lastError: SESSION_ERROR.OFFBOARDED }
+    assert.equal(failed(msgAt('2026-12-07T09:20:00Z'), offboarded), 'MARK_LOCKED')
+  })
+  await check('delivered/read kiriman hulao saat terkunci → kandidat pulih', () => {
+    assert.equal(delivered(msgAt('2026-12-07T10:00:00Z')), 'RECOVER_LOCKED')
+    assert.equal(delivered(msgAt('2026-12-07T10:00:00Z'), locked, 'read'), 'RECOVER_LOCKED')
+  })
+  await check('echo dari HP (coexistence) BUKAN bukti pulih', () => {
+    assert.equal(delivered(msgAt('2026-12-07T10:00:00Z', { source: 'WA_DIRECT' })), null)
+  })
+  await check('delivered tanpa sesi terkunci / tanpa Message / sent → tidak ada aksi', () => {
+    const at = msgAt('2026-12-07T10:00:00Z')
+    assert.equal(delivered(at, connected), null)
+    assert.equal(delivered(at, { ...locked, lastError: SESSION_ERROR.OFFBOARDED }), null)
+    assert.equal(delivered(null), null)
+    // 'sent' hanya "diterima server Meta"; kunci menolak sesudahnya.
+    assert.equal(delivered(at, locked, 'sent'), null)
+    assert.equal(delivered(at, locked, 'deleted'), null)
+  })
+  await check(
+    'failed 131031 berulang tidak memajukan updatedAt → bukti pulih tidak hangus',
+    async () => {
+      const t = fakeDb([row({ status: 'ERROR', lastError: SESSION_ERROR.WABA_LOCKED })])
+      // Webhook berisi [failed pesan lama, delivered pesan 10:00] diproses 10:05.
+      t.clock.now = new Date('2026-12-07T10:05:00Z')
+      await markSessionError('s1', SESSION_ERROR.WABA_LOCKED, t.db)
+      assert.equal(t.get()?.updatedAt.toISOString(), '2026-12-07T09:43:00.000Z')
+      assert.equal(
+        await recoverAfterDelivery('s1', new Date('2026-12-07T10:00:00Z'), t.db),
+        true,
+      )
+    },
+  )
+  await check('alasan kuat BERBEDA tetap menimpa ERROR yang ada', async () => {
+    const t = fakeDb([row({ status: 'ERROR', lastError: SESSION_ERROR.OFFBOARDED })])
+    await markSessionError('s1', SESSION_ERROR.WABA_LOCKED, t.db)
+    assert.equal(t.get()?.lastError, SESSION_ERROR.WABA_LOCKED)
+  })
+  await check('131031 → sesi ERROR + notifikasi berisi jalan keluar', async () => {
+    const t = fakeDb([row()])
+    await markSessionError('s1', SESSION_ERROR.WABA_LOCKED, t.db)
+    assert.equal(t.get()?.status, 'ERROR')
+    assert.equal(t.get()?.lastError, SESSION_ERROR.WABA_LOCKED)
+    assert.equal(t.notifs.length, 1)
+    assert.match(t.notifs[0].message, /Business Support Home/)
+  })
+  await check('pesan yang dikirim SETELAH dikunci terkirim → pulih', async () => {
+    const t = fakeDb([row({ status: 'ERROR', lastError: SESSION_ERROR.WABA_LOCKED })])
+    const ok = await recoverAfterDelivery('s1', new Date('2026-12-07T10:00:00Z'), t.db)
+    assert.equal(ok, true)
+    assert.equal(t.get()?.status, 'CONNECTED')
+    assert.equal(t.get()?.lastError, null)
+  })
+  await check(
+    'status delivered telat untuk pesan SEBELUM dikunci → tetap ERROR',
+    async () => {
+      const t = fakeDb([row({ status: 'ERROR', lastError: SESSION_ERROR.WABA_LOCKED })])
+      const ok = await recoverAfterDelivery('s1', new Date('2026-12-07T09:30:00Z'), t.db)
+      assert.equal(ok, false)
+      assert.equal(t.get()?.status, 'ERROR')
+    },
+  )
+  await check('pesan terkirim TIDAK memulihkan ERROR sebab lain', async () => {
+    const t = fakeDb([
+      row({ status: 'ERROR', lastError: SESSION_ERROR.OFFBOARDED }),
+      row({ id: 's2', status: 'ERROR', lastError: SESSION_ERROR.PARTNER_REMOVED }),
+    ])
+    const later = new Date('2026-12-07T10:00:00Z')
+    assert.equal(await recoverAfterDelivery('s1', later, t.db), false)
+    assert.equal(await recoverAfterDelivery('s2', later, t.db), false)
+    assert.equal(t.get('s1')?.status, 'ERROR')
+    assert.equal(t.get('s2')?.status, 'ERROR')
+  })
+  await check('cek akses per jam TIDAK memulihkan nomor yang dikunci', async () => {
+    // Nomor yang dikunci tetap terbaca Graph API — bukan bukti boleh kirim.
+    const t = fakeDb([row({ status: 'ERROR', lastError: SESSION_ERROR.WABA_LOCKED })])
+    const r = await checkSessionAccess(
+      { id: 's1', phoneNumberId: PHONE_ID, token: 't' },
+      { db: t.db, fetchPhone: async () => ({ ok: true, data: { id: PHONE_ID } }) },
+    )
+    assert.equal(r, 'OK')
+    assert.equal(t.get()?.status, 'ERROR')
+  })
+  await check('recoverAfterDelivery menelan error DB (jalur webhook)', async () => {
+    const broken = {
+      whatsappSession: {
+        updateMany: async () => {
+          throw new Error('db down')
+        },
+      },
+    } as unknown as SessionHealthDb
+    assert.equal(await recoverAfterDelivery('s1', new Date(), broken), false)
+  })
+
   console.log('session-health: checkSessionAccess')
 
   const session = { id: 's1', phoneNumberId: PHONE_ID, token: 't' }
@@ -367,7 +529,7 @@ async function main() {
   await check('ACCOUNT_RECONNECTED → RECOVER', () => {
     assert.deepEqual(decideAccountEvent('ACCOUNT_RECONNECTED'), {
       action: 'RECOVER',
-      reason: SESSION_ERROR.OFFBOARDED,
+      reasons: [SESSION_ERROR.OFFBOARDED],
     })
   })
   await check('PARTNER_REMOVED tetap ERROR semua sesi WABA', () => {
@@ -380,9 +542,11 @@ async function main() {
       decideAccountEvent('DISABLED_UPDATE', { ban_info: { waba_ban_state } })
     assert.equal(d('DISABLE').action, 'ERROR')
     assert.equal(d(undefined).action, 'ERROR')
+    // Kunci 131031 = WABA dibatasi/dinonaktifkan karena kebijakan, jadi
+    // pemulihan WABA ikut membuka penanda kunci.
     assert.deepEqual(d('REINSTATE'), {
       action: 'RECOVER',
-      reason: SESSION_ERROR.WABA_DISABLED,
+      reasons: [SESSION_ERROR.WABA_DISABLED, SESSION_ERROR.WABA_LOCKED],
     })
     assert.deepEqual(d('SCHEDULE_FOR_DISABLE'), { action: 'IGNORE' })
   })

@@ -19,7 +19,7 @@ import type { WabaAccountUpdateValue, WabaChangeValue } from './types'
 
 export type AccountEventDecision =
   | { action: 'ERROR'; reason: string; coexistenceOnly: boolean }
-  | { action: 'RECOVER'; reason: string }
+  | { action: 'RECOVER'; reasons: readonly string[] }
   | { action: 'IGNORE' }
 
 const DECISIONS: ReadonlyMap<string, AccountEventDecision> = new Map([
@@ -51,7 +51,7 @@ const DECISIONS: ReadonlyMap<string, AccountEventDecision> = new Map([
     'ACCOUNT_OFFBOARDED',
     { action: 'ERROR', reason: SESSION_ERROR.OFFBOARDED, coexistenceOnly: true },
   ],
-  ['ACCOUNT_RECONNECTED', { action: 'RECOVER', reason: SESSION_ERROR.OFFBOARDED }],
+  ['ACCOUNT_RECONNECTED', { action: 'RECOVER', reasons: [SESSION_ERROR.OFFBOARDED] }],
 ] satisfies Array<[string, AccountEventDecision]>)
 
 const REPLIES_BLOCKED = 'RESTRICTED_CUSTOMER_INITIATED_MESSAGING'
@@ -62,7 +62,12 @@ export function decideAccountEvent(event: string, value: WabaAccountUpdateValue 
   // menyembunyikan penonaktifan yang nyata.
   const banState = value.ban_info?.waba_ban_state
   if (event === 'DISABLED_UPDATE' && banState === 'REINSTATE') {
-    return { action: 'RECOVER', reason: SESSION_ERROR.WABA_DISABLED }
+    // Kunci 131031 = WABA dibatasi/dinonaktifkan karena kebijakan; bila masih
+    // terkunci, kiriman berikutnya menandainya lagi.
+    return {
+      action: 'RECOVER',
+      reasons: [SESSION_ERROR.WABA_DISABLED, SESSION_ERROR.WABA_LOCKED],
+    }
   }
   if (event === 'DISABLED_UPDATE' && banState === 'SCHEDULE_FOR_DISABLE') return { action: 'IGNORE' }
   if (
@@ -98,7 +103,7 @@ export async function handleAccountUpdate(entryId: string, change: WabaChangeVal
   )
   if (decision.action === 'IGNORE') return
   if (decision.action === 'RECOVER') {
-    await recoverSessions({ wabaId }, [decision.reason])
+    await recoverSessions({ wabaId }, decision.reasons)
     return
   }
 
